@@ -44,12 +44,15 @@ def unu(text: str) -> str:
 
 CONTEXT = [(unu(r["pattern"]), unu(r["replace"])) for r in RULES.get("context", [])]
 DELETE = STRIP + expand(RULES["delete"])
+# Deleted before NFKC, which would turn each of these into a space plus a mark.
+DELETE_BEFORE_NFKC = expand(RULES["isolated_tashkeel"])
 assert not set(MAP) & set(DELETE), "a character is both mapped and deleted"
 
 
 def py_normalize(text: str) -> str:
     """Reference implementation used only to normalize the stopword list."""
-    s = unicodedata.normalize("NFKC", text)
+    before = set(DELETE_BEFORE_NFKC)
+    s = unicodedata.normalize("NFKC", "".join(c for c in text if c not in before))
     dele = set(DELETE)
     s = "".join(c for c in s if c not in dele)
     for pat, rep in CONTEXT:
@@ -83,14 +86,36 @@ def sql_u(s: str) -> str:
 map_from = "".join(MAP.keys())
 map_to = "".join(MAP.values())
 sql_delete = sql_u("".join(DELETE))
+sql_delete_before = sql_u("".join(DELETE_BEFORE_NFKC))
 sql_from = sql_u(map_from)
 sql_to = sql_u(map_to)
 
-inner = "pg_catalog.translate(pg_catalog.normalize(input, 'NFKC'), " + sql_delete + ", '')"
+inner = "pg_catalog.translate(input, " + sql_delete_before + ", '')"
+inner = "pg_catalog.translate(pg_catalog.normalize(" + inner + ", 'NFKC'), " + sql_delete + ", '')"
 for pat, rep in CONTEXT:
     inner = "pg_catalog.regexp_replace(" + inner + ", " + sql_u(pat) + ", " + sql_u(rep) + ", 'g')"
 sql_core = inner
 sql_strip = sql_u("".join(STRIP))
+# Where a digit and an Arabic letter touch, in text that is already normalized.
+NUMBER_EDGE = "(?<=[0-9])(?=[ء-ي])|(?<=[ء-ي])(?=[0-9])"
+
+
+def sql_split_numbers(text: str) -> str:
+    """SQL that puts a space between a number and the Arabic word stuck to it."""
+    return "pg_catalog.regexp_replace(" + text + ", " + sql_u(NUMBER_EDGE) + ", ' ', 'g')"
+
+
+# In a query, a word with a minus gets a comma instead of a space. Postgres then
+# reads the parts as one phrase, so the minus leaves out all of it.
+sql_minus_edge = sql_u("(?<=(^| )-[^ ]*)(" + NUMBER_EDGE + ")")
+sql_query_text = sql_split_numbers(
+    "pg_catalog.regexp_replace(arabic_normalize(query), " + sql_minus_edge + ", ',', 'g')")
+# While someone types, punctuation splits words, as it does in the stored text.
+# Postgres stores 12.5 as one word and the end of covid-19 as -19, so a dot
+# between two digits stays, and so does a minus in front of a digit. A comma
+# before the last one or two digits stays too: 1,25 can become 1,250.
+sql_prefix_text = "pg_catalog.replace(pg_catalog.regexp_replace(" + sql_split_numbers("arabic_normalize(query)") + \
+    r", '[!-+/:-@\[-`{-~]|(?<![0-9]),|,(?![0-9]{1,2}$)|-(?![0-9])|(?<![0-9])\.|\.(?![0-9])', ' ', 'g'), '-', ' -')"
 sql_stop = "ARRAY[" + ", ".join(sql_u(w) for w in STOPWORDS) + "]::text[]"
 
 SQL = f"""-- arabic-search {VERSION}
@@ -129,12 +154,14 @@ AS $fn$
 $fn$;
 
 -- 2. arabic_strip_tashkeel(text): only removes harakat/Quranic marks and
---    tatweel. Letters are left as they are. Handy for display or light matching.
+--    tatweel. Letters are left as they are. NFC first, so a letter and the
+--    hamza mark stored after it (some file names from a Mac) stay one letter.
+--    Handy for display or light matching.
 CREATE OR REPLACE FUNCTION arabic_strip_tashkeel(input text)
 RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 AS $fn$
-  SELECT pg_catalog.translate(input, {sql_strip}, '')
+  SELECT pg_catalog.translate(pg_catalog.normalize(input, 'NFC'), {sql_strip}, '')
 $fn$;
 
 -- 3. arabic_search_terms(text): normalized query words with common Arabic
@@ -155,17 +182,21 @@ $fn$;
 -- 4. arabic_tsvector(text [, config]): what you index for full-text search.
 --    Default config is Postgres's built-in 'arabic' stemmer; pass 'simple'
 --    for mixed Arabic/English text without stemming.
+--    A number stuck to an Arabic word is split from it: 1500جنيه is two words.
 CREATE OR REPLACE FUNCTION arabic_tsvector(doc text, config regconfig DEFAULT 'pg_catalog.arabic')
 RETURNS tsvector
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path FROM CURRENT
 AS $fn$
-  SELECT pg_catalog.to_tsvector(config, arabic_normalize(doc))
+  SELECT pg_catalog.to_tsvector(config, {sql_split_numbers('arabic_normalize(doc)')})
 $fn$;
 
 -- 5. arabic_tsquery(text [, config]): turns what a user typed into a query.
 --    Supports web-search syntax: "exact phrase", or, -exclude.
---    Preserve words inside quotes. Return NULL if only unquoted stopwords remain.
+--    Preserve words inside quotes. Return NULL if only unquoted stopwords
+--    or punctuation (a lone quote or minus while typing) remain.
+--    An unquoted "or" left dangling by stopword removal (first, last, or
+--    right after another "or") is dropped, not searched as a word.
 --    A word also finds itself with "al" in front, and the other way round.
 CREATE OR REPLACE FUNCTION arabic_tsquery(query text, config regconfig DEFAULT 'pg_catalog.arabic')
 RETURNS tsquery
@@ -178,15 +209,33 @@ AS $fn$
     SELECT w, n,
            pg_catalog.sum(pg_catalog.length(w) - pg_catalog.length(pg_catalog.replace(w, '"', '')))
              OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS earlier_quotes
-    FROM pg_catalog.unnest(pg_catalog.string_to_array(arabic_normalize(query), ' '))
+    FROM pg_catalog.unnest(pg_catalog.string_to_array({sql_query_text}, ' '))
          WITH ORDINALITY AS t(w, n)
     WHERE w <> ''
-  ), typed AS (
-    SELECT pg_catalog.string_agg(w, ' ' ORDER BY n) AS txt
+  ), kept AS (
+    SELECT w, n, earlier_quotes,
+           pg_catalog.lag(w) OVER (ORDER BY n) AS prev_w,
+           pg_catalog.lag(earlier_quotes) OVER (ORDER BY n) AS prev_earlier_quotes,
+           -- Is there a searchable word (not a dangling "or", not punctuation)
+           -- before / after this token, once stopwords are gone?
+           pg_catalog.bool_or(NOT (w = 'or' AND coalesce(earlier_quotes, 0) % 2 = 0)
+                              AND pg_catalog.btrim(w, {sql_u(STOPWORD_EDGE_PUNCTUATION + '"-/')}) <> '')
+             OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS word_before,
+           pg_catalog.bool_or(NOT (w = 'or' AND coalesce(earlier_quotes, 0) % 2 = 0)
+                              AND pg_catalog.btrim(w, {sql_u(STOPWORD_EDGE_PUNCTUATION + '"-/')}) <> '')
+             OVER (ORDER BY n ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS word_after
     FROM tokens
     WHERE coalesce(earlier_quotes, 0) % 2 = 1
        OR pg_catalog.strpos(w, '"') > 0
        OR NOT (pg_catalog.btrim(w, {sql_u(STOPWORD_EDGE_PUNCTUATION)}) = ANY ({sql_stop}))
+  ), typed AS (
+    SELECT pg_catalog.string_agg(w, ' ' ORDER BY n) AS txt
+    FROM kept
+    WHERE NOT (w = 'or' AND coalesce(earlier_quotes, 0) % 2 = 0
+               AND (NOT coalesce(word_before, false)
+                    OR NOT coalesce(word_after, false)
+                    OR (prev_w = 'or' AND coalesce(prev_earlier_quotes, 0) % 2 = 0)))
+    HAVING pg_catalog.bool_or(pg_catalog.btrim(w, {sql_u(STOPWORD_EDGE_PUNCTUATION + '"-')}) <> '')
   ), base AS (
     SELECT txt, pg_catalog.websearch_to_tsquery(config, txt) AS q FROM typed
   ),
@@ -220,6 +269,7 @@ AS $fn$
             LEFT JOIN stems s ON s.lexeme = t.m[1]),
            q)
   FROM base
+  WHERE pg_catalog.numnode(q) > 0
 $fn$;
 
 -- 6. arabic_prefix_tsquery(text [, config]): for search-as-you-type. Every
@@ -233,6 +283,8 @@ AS $fn$
   -- Each typed word w becomes (w:* | w-without-"al":* | "al"-and-w:*), because
   -- the stemmer drops the article from whole words but not from short fragments,
   -- and can give a word a different stem when it has the article.
+  -- A number with a minus in front is searched with and without it. So is a
+  -- number with a comma that can still become a price, such as 1,25.
   SELECT pg_catalog.to_tsquery(config,
            pg_catalog.string_agg(
              '(' || pg_catalog.quote_literal(w) || ':* | '
@@ -240,17 +292,21 @@ AS $fn$
                       CASE WHEN bare <> '' THEN bare ELSE w END)
                  || ':* | '
                  || pg_catalog.quote_literal(
-                      CASE WHEN bare ~ {sql_u('^[ء-ي]{3}')} THEN {sql_u('ال')} || bare ELSE w END)
-                 || ':*)',
+                      CASE WHEN bare ~ {sql_u('^[ء-ي]{3}')} THEN {sql_u('ال')} || bare
+                           ELSE pg_catalog.replace(w, ',', '') END)
+                 || ':*'
+                 || CASE WHEN bare = w
+                           AND w ~ {sql_u('^[فبوكس][ء-ي]{3,}$')}
+                           AND pg_catalog.to_tsvector(config, {sql_u('السياره')})
+                               <> pg_catalog.to_tsvector('pg_catalog.simple', {sql_u('السياره')})
+                         THEN ' | ' || pg_catalog.quote_literal(pg_catalog.substr(w, 2)) || ':*'
+                         ELSE '' END
+                 || ')',
              ' & ' ORDER BY n))
   FROM (
     SELECT w, n,
-           pg_catalog.regexp_replace(w, {sql_u('^(و|ف|ب|ك)?(ال|لل)')}, '') AS bare
-    FROM (
-      SELECT pg_catalog.regexp_replace(w, '[!-/:-@\\[-`{{-~]', '', 'g') AS w, n
-      FROM pg_catalog.unnest(arabic_search_terms(query)) WITH ORDINALITY AS t(w, n)
-    ) a
-    WHERE w <> ''
+           pg_catalog.regexp_replace(w, {sql_u('^(-|(و|ف|ب|ك)?(ال|لل))|,')}, '', 'g') AS bare
+    FROM pg_catalog.unnest(arabic_search_terms({sql_prefix_text})) WITH ORDINALITY AS t(w, n)
   ) s
   HAVING pg_catalog.count(*) > 0
 $fn$;
@@ -409,11 +465,12 @@ ts = [
     f'export const RULES_VERSION = "{VERSION}";',
     f"export const MAP_FROM = {js_str(map_from)};",
     f"export const MAP_TO = {js_str(map_to)};",
+    f"export const DELETE_BEFORE_NFKC = {js_str(''.join(DELETE_BEFORE_NFKC))};",
     f"export const DELETE_CHARS = {js_str(''.join(DELETE))};",
     f"export const STRIP_CHARS = {js_str(''.join(STRIP))};",
     f"export const STOPWORD_EDGE_PUNCTUATION = {js_str(STOPWORD_EDGE_PUNCTUATION)};",
     "export const STOPWORDS: readonly string[] = [" + ", ".join(js_str(w) for w in STOPWORDS) + "];",
-    "export const CONTEXT: ReadonlyArray<readonly [string, string]> = [" + ", ".join("[" + js_str(p) + ", " + js_str(r) + "]" for p, r in CONTEXT) + "];",
+    "export const CONTEXT: ReadonlyArray<readonly [string, string]> = [" + ", ".join("[" + js_str(p) + ", " + js_str(r.replace("\\", "$")) + "]" for p, r in CONTEXT) + "];",
     "",
 ]
 (ROOT / "js" / "src" / "rules.generated.ts").write_text("\n".join(ts), encoding="utf-8")
@@ -429,6 +486,7 @@ py = [
     f'RULES_VERSION = "{VERSION}"',
     f"MAP_FROM = {py_str(map_from)}",
     f"MAP_TO = {py_str(map_to)}",
+    f"DELETE_BEFORE_NFKC = {py_str(''.join(DELETE_BEFORE_NFKC))}",
     f"DELETE_CHARS = {py_str(''.join(DELETE))}",
     f"STRIP_CHARS = {py_str(''.join(STRIP))}",
     f"STOPWORD_EDGE_PUNCTUATION = {py_str(STOPWORD_EDGE_PUNCTUATION)}",
